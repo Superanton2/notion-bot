@@ -57,6 +57,7 @@ BASES = {
         "show": ["Тімлід", "Команда", "Чат"],
     },
 }
+LYUDI_ID = "44766c31-26ae-81d2-b8e1-000b4d4f3283"  # таблиця «Люди», моделі не показується
 WRITABLE_TYPES = {
     "title", "rich_text", "number", "select", "multi_select", "status",
     "date", "relation", "people", "url", "checkbox",
@@ -281,7 +282,7 @@ def parse_date(value):
 
 class Snapshot:
     _schemas = (0, {})
-    _users = (0, {})
+    _people_dir = (0, {}, {})
 
     def __init__(self):
         now = time.time()
@@ -309,6 +310,34 @@ class Snapshot:
                 }
                 self.rows[base].append(row)
                 self.by_ref[row["ref"]] = row
+        self.user_dirs = {}
+        for r in self.rows.get("Напрямки", []):
+            for field in ("Команда", "Тімлід"):
+                for u in (r["multi"].get(field, {}).get("people") or []):
+                    self.user_dirs.setdefault(u["id"], set()).add(r["title"])
+        self.people = []
+        try:
+            for p in self._pages(LYUDI_ID):
+                pr = p["properties"]
+                vals = {n: plain(v, {}) for n, v in pr.items()}
+                name = (vals.get("Ім'я та прізвище") or [""])[0]
+                alias = (vals.get("Як звертатись") or [""])[0]
+                tag = (vals.get("tg") or [""])[0]
+                email = next((v["email"] for v in pr.values()
+                              if v["type"] == "email" and v.get("email")), "")
+                dir_ids = []
+                for v in pr.values():
+                    if v["type"] == "relation":
+                        dir_ids = [x["id"] for x in v["relation"]]
+                        break
+                dirs = sorted({self.titles[i] for i in dir_ids if i in self.titles})
+                match = [m.strip() for m in [name] + re.split(r"[\\/,;()]| або | і | та ", alias)
+                         if m and len(m.strip()) > 1]
+                if name:
+                    self.people.append({"name": name, "tag": tag, "email": email,
+                                        "dirs": dirs, "match": match or [name]})
+        except UserError as e:
+            log.warning("Таблиця «Люди» недоступна: %s", e)
 
     @staticmethod
     def _pages(source_id):
@@ -324,18 +353,70 @@ class Snapshot:
     def title_field(self, base):
         return next(n for n, s in self.schemas[base].items() if s["type"] == "title")
 
-    def users(self):
-        if time.time() - Snapshot._users[0] > 600:
-            found, cursor = {}, None
+    def _dir(self):
+        if time.time() - Snapshot._people_dir[0] > 600:
+            names, emails, cursor = {}, {}, None
             while True:
                 res = notion("GET", "/users?page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
-                found.update({u["name"]: u["id"] for u in res["results"]
-                              if u.get("type") == "person" and u.get("name")})
+                for u in res["results"]:
+                    if u.get("type") != "person":
+                        continue
+                    if u.get("name"):
+                        names[u["name"]] = u["id"]
+                    em = (u.get("person") or {}).get("email")
+                    if em:
+                        emails[norm(em)] = u["id"]
                 cursor = res.get("next_cursor")
                 if not res.get("has_more"):
                     break
-            Snapshot._users = (time.time(), found)
-        return Snapshot._users[1]
+            Snapshot._people_dir = (time.time(), names, emails)
+        return Snapshot._people_dir
+
+    def users(self):
+        return self._dir()[1]
+
+    def emails(self):
+        return self._dir()[2]
+
+    def _person_user(self, p):
+        uid = self.emails().get(norm(p["email"])) if p["email"] else None
+        uid = uid or self.users().get(p["name"])
+        if not uid:
+            raise UserError(f"Не знайшов акаунт Notion для «{p['name']}» — перевірте «Пошта Notion».")
+        return {"name": p["name"], "user_id": uid, "dirs": p["dirs"] or sorted(self.user_dirs.get(uid, []))}
+
+    def resolve_person(self, ref):
+        """Ref (ім'я, аліас або @тег) -> {name, user_id, dirs}."""
+        raw = ref.strip()
+        if raw.startswith("@"):
+            key = norm(raw.lstrip("@"))
+            found = [p for p in self.people if p["tag"] and norm(p["tag"].lstrip("@")) == key]
+            if not found:
+                raise UserError(f"Тег «{raw}» не знайдено в таблиці «Люди».")
+            if len({p["email"] or p["name"] for p in found}) > 1:
+                raise UserError(f"Тег «{raw}» веде до кількох людей — перевірте «Люди».")
+            return self._person_user(found[0])
+        qs = words(raw)
+        matched = {}
+        for p in self.people:
+            if qs and any(words(m) and all(any(alike(w, x) for x in words(m)) for w in qs)
+                          for m in p["match"]):
+                matched[p["email"] or p["name"]] = p
+        if len(matched) == 1:
+            return self._person_user(next(iter(matched.values())))
+        if len(matched) > 1:
+            opts = ", ".join(p["name"] for p in matched.values())
+            raise UserError(f"Кілька людей підходять під «{raw}»: {opts}. Уточніть.")
+        names = self.users()
+        chosen = pick_person(raw, list(names), "Виконавець")
+        uid = names[chosen]
+        return {"name": chosen, "user_id": uid, "dirs": sorted(self.user_dirs.get(uid, []))}
+
+    def direction_page_id(self, name):
+        found = [r for r in self.rows.get("Напрямки", []) if norm(r["title"]) == norm(name)]
+        if len(found) != 1:
+            raise UserError(f"Напрямок «{name}» не знайдено однозначно.")
+        return found[0]["id"]
 
     def to_property(self, base, name, values):
         spec = self.schemas[base].get(name)
@@ -451,6 +532,7 @@ SCHEMA = _obj({
         "base": _BASE,
         "refs": _STRS,
         "candidates": _STRS,
+        "assignee": _STR,
         "fields": {"type": "array", "items": _obj({"name": _STR, "values": _STRS})},
     })},
     "lists": {"type": "array", "items": _obj({
@@ -493,6 +575,11 @@ SYSTEM = """Ти розбираєш повідомлення організат�
 - Для relation вказуй точні назви записів. Щоб додати зв'язок, передай і старі, і новий.
 - Для people вказуй ім'я в називному відмінку, програма сама знайде людину. Дати: РРРР-ММ-ДД, з часом РРРР-ММ-ДДTГГ:ХХ, період через «/».
 - Для create обов'язково заповни поле типу title.
+- assignee: якщо задачу «видають», доручають або призначають людині (за іменем чи @тегом),
+  встав сюди це посилання дослівно (ім'я як у запиті, напр. «Олені», або «@тег»). Тоді НЕ додавай
+  «Відповідальний» і «Напрямок» у fields — програма сама знайде людину й визначить напрямок.
+  Якщо людину не згадують, assignee лиши порожнім. Текст задачі все одно поклади в поле title;
+  якщо тексту задачі немає, operation не створюй, а перепитай у reply, що це за задача.
 - Видаляй тільки на пряме прохання. «Закрити» чи «завершити» задачу не означає видалити.
 
 Правила вибірок:
@@ -679,7 +766,7 @@ class Bot:
 
     # --- зміни ---
 
-    def apply(self, op, rows, snap, batch):
+    def apply(self, op, rows, snap, batch, extra=None):
         """Виконує одну операцію, повертає рядки звіту."""
         base = op["base"]
         if not BASES[base]["write"]:
@@ -692,6 +779,7 @@ class Bot:
                 out.append(f"🗑 Видалено: {html.escape(r['title'])}")
             return out
         props = {f["name"]: snap.to_property(base, f["name"], f["values"]) for f in op["fields"]}
+        props.update(extra or {})
         if not props:
             raise UserError("Не вказано, що саме змінити.")
         if op["op"] == "create":
@@ -812,16 +900,37 @@ class Bot:
                     raise UserError("Запит розібрано суперечливо, уточніть назву запису.")
                 if not BASES[base]["write"]:
                     raise UserError(f"База «{base}» доступна лише для читання.")
+                sch = snap.schemas[base]
+                extra = {}
+                if op.get("assignee", "").strip():
+                    person = snap.resolve_person(op["assignee"])
+                    if "Відповідальний" in sch:
+                        extra["Відповідальний"] = {"people": [{"object": "user", "id": person["user_id"]}]}
+                    if (op["op"] == "create" and "Напрямок" in sch
+                            and not any(f["name"] == "Напрямок" for f in op["fields"])):
+                        dirs = person["dirs"]
+                        if len(dirs) == 1:
+                            extra["Напрямок"] = {"relation": [{"id": snap.direction_page_id(dirs[0])}]}
+                        elif len(dirs) > 1:
+                            pid = self.store.add_pending({
+                                "kind": "assign_dir", "op": op, "user_id": person["user_id"],
+                                "person_name": person["name"], "dirs": dirs})
+                            keys = [[{"text": d[:60], "callback_data": f"p:{pid}:{i}"}]
+                                    for i, d in enumerate(dirs)]
+                            keys.append([{"text": "Скасувати", "callback_data": f"p:{pid}:no"}])
+                            questions.append(
+                                (f"У якому напрямку задача для {html.escape(person['name'])}?", keys))
+                            continue
                 if op["op"] == "create":
-                    done += self.apply(op, [], snap, batch)
+                    done += self.apply(op, [], snap, batch, extra)
                 elif rows and op["op"] == "delete":
                     questions.append(self.confirm_delete(base, rows))
                 elif rows:
-                    done += self.apply(op, rows, snap, batch)
+                    done += self.apply(op, rows, snap, batch, extra)
                 elif options:
                     pid = self.store.add_pending({
                         "kind": "choose", "op": op, "ids": [r["id"] for r in options],
-                        "multi": [r["multi"] for r in options]})
+                        "multi": [r["multi"] for r in options], "extra": extra})
                     keys = [[{"text": r["title"][:60], "callback_data": f"p:{pid}:{i}"}]
                             for i, r in enumerate(options)]
                     keys.append([{"text": "Скасувати", "callback_data": f"p:{pid}:no"}])
@@ -895,6 +1004,15 @@ class Bot:
         if choice == "no":
             return "Скасовано.", None
         batch = self.store.new_batch()
+        if item["kind"] == "assign_dir":
+            snap = Snapshot()
+            extra = {"Відповідальний": {"people": [{"object": "user", "id": item["user_id"]}]},
+                     "Напрямок": {"relation": [{"id": snap.direction_page_id(item["dirs"][int(choice)])}]}}
+            try:
+                out = self.apply(item["op"], [], snap, batch, extra)
+            except UserError as e:
+                out = [f"⚠️ {html.escape(str(e))}"]
+            return "\n".join(out), self.undo_button(batch) if self.store.active_changes(batch) else None
         if item["kind"] == "delete":
             op, rows, snap = {"op": "delete", "base": item["base"]}, item["rows"], None
             pages = [notion("GET", f"/pages/{r['id']}") for r in rows]
@@ -913,7 +1031,7 @@ class Bot:
             if op["op"] == "delete":
                 return self.confirm_delete(op["base"], rows)
         try:
-            out = self.apply(op, rows, snap, batch)
+            out = self.apply(op, rows, snap, batch, item.get("extra"))
         except UserError as e:
             out = [f"⚠️ {html.escape(str(e))}"]
         return "\n".join(out), self.undo_button(batch) if self.store.active_changes(batch) else None

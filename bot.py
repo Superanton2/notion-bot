@@ -248,7 +248,7 @@ def alike(a, b):
     if short < 3:
         return False
     common = len(os.path.commonprefix([a, b]))
-    if common >= max(3, short - 2) and abs(len(a) - len(b)) <= 4:
+    if common >= max(3, short - 1) and abs(len(a) - len(b)) <= 4:
         return True
     return short >= 4 and SequenceMatcher(None, a, b).ratio() >= 0.75
 
@@ -333,9 +333,11 @@ class Snapshot:
                 dirs = sorted({self.titles[i] for i in dir_ids if i in self.titles})
                 match = [m.strip() for m in [name] + re.split(r"[\\/,;()]| або | і | та ", alias)
                          if m and len(m.strip()) > 1]
+                person_id = next((u["id"] for v in pr.values() if v["type"] == "people"
+                                  for u in (v.get("people") or [])), None)
                 if name:
-                    self.people.append({"name": name, "tag": tag, "email": email,
-                                        "dirs": dirs, "match": match or [name]})
+                    self.people.append({"name": name, "tag": tag, "email": email, "dirs": dirs,
+                                        "match": match or [name], "person_id": person_id})
         except UserError as e:
             log.warning("Таблиця «Люди» недоступна: %s", e)
         # Гостей простору API не віддає списком, але вони є в полях-персонах баз.
@@ -403,7 +405,9 @@ class Snapshot:
         return next(iter(cands)) if len(cands) == 1 else None
 
     def _person_user(self, p):
-        uid = (self.emails().get(norm(p["email"])) if p["email"] else None) or self._name_id(p["name"])
+        uid = (p.get("person_id")
+               or (self.emails().get(norm(p["email"])) if p["email"] else None)
+               or self._name_id(p["name"]))
         if not uid:
             raise UserError(f"Не знайшов акаунт Notion для «{p['name']}». Переконайтесь, що її "
                             "запрошено у простір і додано в «Команду» або «Тімлід» свого напрямку.")

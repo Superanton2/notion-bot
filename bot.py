@@ -416,14 +416,14 @@ class Snapshot:
     def resolve_person(self, ref):
         """Ref (ім'я, аліас або @тег) -> {name, user_id, dirs}."""
         raw = ref.strip()
-        if raw.startswith("@"):
-            key = norm(raw.lstrip("@"))
-            found = [p for p in self.people if p["tag"] and norm(p["tag"].lstrip("@")) == key]
-            if not found:
-                raise UserError(f"Тег «{raw}» не знайдено в таблиці «Люди».")
-            if len({p["email"] or p["name"] for p in found}) > 1:
+        key = norm(raw.lstrip("@"))
+        by_tag = [p for p in self.people if p["tag"] and norm(p["tag"].lstrip("@")) == key]
+        if by_tag:
+            if len({p.get("person_id") or p["email"] or p["name"] for p in by_tag}) > 1:
                 raise UserError(f"Тег «{raw}» веде до кількох людей — перевірте «Люди».")
-            return self._person_user(found[0])
+            return self._person_user(by_tag[0])
+        if raw.startswith("@"):
+            raise UserError(f"Тег «{raw}» не знайдено в таблиці «Люди».")
         qs = words(raw)
         matched = {}
         for p in self.people:
@@ -613,7 +613,7 @@ SYSTEM = """Ти розбираєш повідомлення організат�
 Правила вибірок:
 - На «виведи», «покажи», «які» створюй lists, а записи в reply не перелічуй.
 - «Категорія» задачі означає поле «Напрямок». value для eq бери точно з даних.
-- Відбір за людиною: contains з ім'ям у називному відмінку. Відбір за словом у назві: contains з основою слова.
+- Відбір за людиною: contains зі значенням, як написав користувач (ім'я, аліас або @тег) — програма сама знайде людину. Відбір за словом у назві: contains з основою слова.
 - «Найближчі дедлайни»: дві вибірки. «Задачі», де Статус ne Готово і Дедлайн not_empty, сортування за Дедлайн;
   і «Ключові дати», де Дата gte сьогодні й Статус дати ne Відхилено, сортування за Дата.
 - limit: 0 означає без обмеження. sort_by порожній, якщо порядок не важливий.
@@ -716,13 +716,22 @@ def matches(row, cond, schema):
 
 def render_list(spec, snap):
     base, schema = spec["base"], snap.schemas[spec["base"]]
-    where = []
+    where, people_conds = [], []
     for c in spec["where"]:
         if schema.get(c["field"], {}).get("type") == "people" and c["test"] in ("eq", "ne", "contains"):
-            c = {**c, "value": pick_person(c["value"], list(snap.users()), c["field"]),
-                 "test": "ne" if c["test"] == "ne" else "eq"}
-        where.append(c)
-    rows = [r for r in snap.rows[base] if all(matches(r, c, schema) for c in where)]
+            people_conds.append((c["field"], c["test"] == "ne", snap.resolve_person(c["value"])["user_id"]))
+        else:
+            where.append(c)
+
+    def ok(r):
+        if not all(matches(r, c, schema) for c in where):
+            return False
+        for field, negate, uid in people_conds:
+            ids = [u["id"] for u in (r["multi"].get(field, {}).get("people") or [])]
+            if (uid in ids) == negate:
+                return False
+        return True
+    rows = [r for r in snap.rows[base] if ok(r)]
     key = spec["sort_by"]
     if key in schema:
         filled = [r for r in rows if r["fields"].get(key)]

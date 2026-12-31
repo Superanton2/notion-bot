@@ -769,8 +769,10 @@ class Bot:
     def __init__(self, store):
         self.store = store
         self.history = deque(maxlen=4)
+        self.username = None
+        self.bot_id = None
 
-    def send(self, text, buttons=None, reply_to=None):
+    def send(self, text, buttons=None, reply_to=None, thread=None):
         chunks, cur = [], ""
         for line in text.split("\n"):
             if cur and len(cur) + len(line) + 1 > 3900:
@@ -781,8 +783,8 @@ class Bot:
         chunks.append(cur)
         for i, chunk in enumerate(chunks):
             params = {"chat_id": CHAT_ID, "link_preview_options": {"is_disabled": True}}
-            if THREAD_ID > 1:
-                params["message_thread_id"] = THREAD_ID
+            if thread:
+                params["message_thread_id"] = thread
             if reply_to and i == 0:
                 params["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
             if buttons and i == len(chunks) - 1:
@@ -793,11 +795,11 @@ class Bot:
                 log.warning("%s; надсилаю без форматування", e)
                 tg("sendMessage", text=html.unescape(re.sub(r"<[^>]+>", "", chunk))[:4000], **params)
 
-    def typing(self, stop):
+    def typing(self, stop, thread=None):
         while not stop.is_set():
             try:
                 tg("sendChatAction", chat_id=CHAT_ID, action="typing",
-                   **({"message_thread_id": THREAD_ID} if THREAD_ID > 1 else {}))
+                   **({"message_thread_id": thread} if thread else {}))
             except Exception:
                 pass
             stop.wait(4)
@@ -904,20 +906,22 @@ class Bot:
 
     # --- вхідні події ---
 
-    def on_message(self, msg):
+    def on_message(self, msg, thread=None):
         text = (msg.get("text") or msg.get("caption") or "").strip()
+        if self.username:
+            text = re.sub(rf"@{re.escape(self.username)}\b", "", text, flags=re.I).strip()
         if not text:
             return
         mid = msg["message_id"]
         quote = msg.get("reply_to_message") or {}
         quoted = "" if quote.get("forum_topic_created") else quote.get("text") or ""
         stop = threading.Event()
-        threading.Thread(target=self.typing, args=(stop,), daemon=True).start()
+        threading.Thread(target=self.typing, args=(stop, thread), daemon=True).start()
         try:
             snap = Snapshot()
             plan = understand(text, quoted, self.history, snap)
             log.info("Запит: %s | План: %s", text, json.dumps(plan, ensure_ascii=False))
-            self.execute(text, plan, snap, mid)
+            self.execute(text, plan, snap, mid, thread)
         except UserError as e:
             self.send(f"⚠️ {html.escape(str(e))}", reply_to=mid)
         except Exception:
@@ -926,7 +930,7 @@ class Bot:
         finally:
             stop.set()
 
-    def execute(self, text, plan, snap, mid):
+    def execute(self, text, plan, snap, mid, thread=None):
         done, errors, questions = [], [], []
         batch = self.store.new_batch()
         for op in plan["operations"]:
@@ -989,16 +993,16 @@ class Bot:
         body = "\n\n".join(x for x in (reply, "\n".join(done), "\n\n".join(lists), "\n".join(errors)) if x)
         if body:
             has_undo = bool(self.store.active_changes(batch))
-            self.send(body, self.undo_button(batch) if has_undo else None, mid)
+            self.send(body, self.undo_button(batch) if has_undo else None, mid, thread)
         for question, keys in questions:
-            self.send(question, keys, mid)
+            self.send(question, keys, mid, thread)
         if not body and not questions:
-            self.send("Не зрозумів запит, сформулюйте інакше.", reply_to=mid)
+            self.send("Не зрозумів запит, сформулюйте інакше.", reply_to=mid, thread=thread)
         summary = body or "\n".join(q for q, _ in questions)
         self.history.append(f"Користувач: {text[:500]}")
         self.history.append(f"Бот: {html.unescape(re.sub(r'<[^>]+>', '', summary))[:700]}")
 
-    def on_button(self, cq):
+    def on_button(self, cq, thread=None):
         msg, data = cq["message"], cq.get("data", "")
         try:
             tg("answerCallbackQuery", callback_query_id=cq["id"])
@@ -1018,7 +1022,7 @@ class Bot:
                    reply_markup={"inline_keyboard": []})
             except RuntimeError as e:
                 log.warning("%s", e)
-            self.send(text, keys, msg["message_id"])
+            self.send(text, keys, msg["message_id"], thread)
             return
         try:
             tg("editMessageText", chat_id=CHAT_ID, message_id=msg["message_id"], text=text[:4000],
@@ -1026,7 +1030,7 @@ class Bot:
                reply_markup={"inline_keyboard": keys or []})
         except RuntimeError as e:
             log.warning("%s", e)
-            self.send(text, keys)
+            self.send(text, keys, thread=thread)
 
     def press(self, data):
         kind, _, rest = data.partition(":")
@@ -1080,20 +1084,36 @@ class Bot:
         if not msg:
             return
         chat = msg["chat"]["id"]
-        thread = msg.get("message_thread_id", 0) if msg.get("is_topic_message") else 0
+        thread_raw = msg.get("message_thread_id") if msg.get("is_topic_message") else None
         if not CHAT_ID or not THREAD_ID:
-            log.info("Налаштування: TELEGRAM_CHAT_ID=%s TELEGRAM_THREAD_ID=%s", chat, thread or 1)
+            log.info("Налаштування: TELEGRAM_CHAT_ID=%s TELEGRAM_THREAD_ID=%s", chat, thread_raw or 1)
             return
-        # Гілка General не має власного номера, у налаштуваннях це 1.
-        if chat != CHAT_ID or (thread or 1) != THREAD_ID:
+        if chat != CHAT_ID:
             return
         if cq:
-            self.on_button(cq)
-        elif not (msg.get("from") or {}).get("is_bot"):
-            self.on_message(msg)
+            self.on_button(cq, thread_raw)
+            return
+        if (msg.get("from") or {}).get("is_bot"):
+            return
+        # Основна гілка — реагуємо на все; інші — лише на згадку або відповідь у треді бота.
+        if (thread_raw or 1) != THREAD_ID and not self._addressed(msg):
+            return
+        self.on_message(msg, thread_raw)
+
+    def _addressed(self, msg):
+        tag = f"@{self.username}".lower() if self.username else None
+        text = (msg.get("text") or msg.get("caption") or "").lower()
+        if tag and tag in text:
+            return True
+        rep = msg.get("reply_to_message") or {}
+        if (rep.get("from") or {}).get("id") == self.bot_id and self.bot_id:
+            return True
+        rtext = (rep.get("text") or rep.get("caption") or "").lower()
+        return bool(tag and tag in rtext)
 
     def run(self):
         me = tg("getMe")
+        self.username, self.bot_id = me.get("username"), me.get("id")
         log.info("Запущено @%s", me["username"])
         if not CHAT_ID or not THREAD_ID:
             log.info("Напишіть повідомлення в потрібну гілку: тут з'являться її номери для .env")
